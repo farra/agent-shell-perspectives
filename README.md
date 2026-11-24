@@ -72,6 +72,10 @@ lists:
   directory, so nothing goes missing.
 - **bare**: every project in the stash.
 
+The dashboard's directory follows the current perspective's worktree, so a
+command run from it (a treemacs toggle, projectile, magit) acts on that
+worktree. Choosing a session switches first to a perspective that holds it.
+
 | Key   | Action                                                      |
 |-------|-------------------------------------------------------------|
 | `RET` | Go to the worktree's perspective, or the agent's buffer      |
@@ -144,6 +148,7 @@ holds the commands under these keys:
 | `d` | `agent-shell-perspectives-dispose`          |
 | `a` | `agent-shell-perspectives-new-agent`        |
 | `i` | `agent-shell-perspectives-issues`           |
+| `k` | `agent-shell-perspectives-check`            |
 
 ## Customization
 
@@ -164,6 +169,25 @@ likely to change:
 `agent-shell-perspectives-open-functions` runs with the worktree path after a
 new perspective opens; add a function there to show treemacs, start a
 terminal, or anything else you want in a fresh worktree.
+
+### Treemacs
+
+With treemacs scoped to perspectives (`treemacs-persp`), each worktree's
+perspective gets a treemacs workspace holding that worktree. The package sets
+it when the perspective opens and deletes it on dispose. Left to itself,
+treemacs builds the workspace from whatever buffer is current a moment after
+the switch, and keeps that guess across sessions. If you have added other
+projects to the workspace, they are kept.
+
+### Stray buffers
+
+Showing a buffer adds it to the current perspective, and Doom never takes it
+out of the one it came from. So a buffer shown while the wrong perspective is
+current stays there, and editing a file from another worktree's checkout means
+editing the wrong branch. `M-x agent-shell-perspectives-check` lists buffers
+whose directory is outside their perspective's worktree, and agents held by
+more than one perspective. Disposing of a worktree kills its buffers in every
+perspective, except unsaved ones, which the confirmation lists.
 
 ## Development
 

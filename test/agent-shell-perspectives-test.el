@@ -279,5 +279,219 @@ AGENTS is a list of (BUFFER STATUS NAME)."
               (should-not (member "demo/p" (persp-names-current-frame-fast-ordered)))))
         (persp-mode -1)))))
 
+(defmacro asp-test--with-persp (&rest body)
+  "Run BODY in a sandbox with `persp-mode' on and agent-shell stubbed."
+  (declare (indent 0))
+  `(progn
+     (skip-unless (require 'persp-mode nil t))
+     (asp-test--with-sandbox
+       (let ((persp-auto-resume-time -1)
+             (persp-auto-save-opt 0)
+             (persp-save-dir (expand-file-name "persp/" root)))
+         (persp-mode 1)
+         (unwind-protect
+             (asp-test--with-agents nil ,@body)
+           (persp-mode -1))))))
+
+(defun asp-test--current ()
+  "Return the name of the current perspective."
+  (agent-shell-perspectives--current-workspace-name))
+
+(ert-deftest asp-test-failed-switch-stays-out ()
+  "If a perspective can't be made current, nothing is opened in another."
+  (asp-test--with-persp
+    (agent-shell-perspectives-clone origin)
+    (let ((wt (agent-shell-perspectives-create "demo" "p" "me"))
+          (opened nil))
+      (persp-switch "none")
+      (cl-letf (((symbol-function 'persp-switch) #'ignore))
+        (should-not (agent-shell-perspectives--workspace-switch "demo/p"))
+        (let ((agent-shell-perspectives-open-functions
+               (list (lambda (_) (setq opened t)))))
+          (should-error (agent-shell-perspectives--open wt "demo") :type 'user-error)))
+      (should-not opened)
+      (should (equal (asp-test--current) "none")))))
+
+(ert-deftest asp-test-show-buffer-switches-to-its-perspective ()
+  "A session shown from the dashboard goes to the perspective holding it."
+  (asp-test--with-persp
+    (let ((buf (generate-new-buffer "asp-session")))
+      (unwind-protect
+          (progn
+            (persp-switch "a")
+            (persp-add-buffer buf (persp-get-by-name "a") nil nil)
+            (persp-switch "b")
+            (agent-shell-perspectives--show-buffer buf)
+            (should (equal (asp-test--current) "a"))
+            ;; Already held by the current perspective: stay.
+            (persp-add-buffer buf (persp-get-by-name "b") nil nil)
+            (persp-switch "b")
+            (agent-shell-perspectives--show-buffer buf)
+            (should (equal (asp-test--current) "b")))
+        (kill-buffer buf)))))
+
+(ert-deftest asp-test-dashboard-directory-follows-perspective ()
+  "Commands run from the dashboard see the current worktree."
+  (asp-test--with-persp
+    (agent-shell-perspectives-clone origin)
+    (let ((dash (get-buffer-create agent-shell-perspectives-dashboard-buffer)))
+      (unwind-protect
+          (let ((wt (agent-shell-perspectives-create "demo" "d" "me")))
+            (should (equal (buffer-local-value 'default-directory dash)
+                           (file-name-as-directory wt)))
+            (persp-switch "none")
+            (agent-shell-perspectives--sync-dashboard-directory)
+            (should (equal (buffer-local-value 'default-directory dash)
+                           (file-name-as-directory agent-shell-perspectives-base-dir)))
+            (agent-shell-perspectives--open wt "demo")
+            (should (equal (buffer-local-value 'default-directory dash)
+                           (file-name-as-directory wt))))
+        (kill-buffer dash)))))
+
+(ert-deftest asp-test-strays ()
+  "The check finds buffers from outside a worktree in its perspective."
+  (asp-test--with-persp
+    (agent-shell-perspectives-clone origin)
+    (let* ((wt (agent-shell-perspectives-create "demo" "s" "me"))
+           (inside (asp-test--agent-buffer wt))
+           (outside (asp-test--agent-buffer root)))
+      (unwind-protect
+          (let ((persp (persp-get-by-name "demo/s")))
+            (persp-add-buffer (list inside outside) persp nil nil)
+            (let ((strays (agent-shell-perspectives--strays)))
+              (should (seq-find (lambda (s) (eq (nth 1 s) outside)) strays))
+              (should-not (seq-find (lambda (s) (eq (nth 1 s) inside)) strays))))
+        (kill-buffer inside)
+        (kill-buffer outside)))))
+
+(ert-deftest asp-test-dispose-kills-strays-keeps-unsaved ()
+  "Disposing kills the worktree's buffers everywhere, except unsaved ones."
+  (asp-test--with-sandbox
+    (let* ((bare (agent-shell-perspectives-clone origin))
+           (wt (agent-shell-perspectives-create "demo" "k" "me"))
+           (saved (find-file-noselect (expand-file-name "README.md" wt)))
+           (unsaved (find-file-noselect (expand-file-name "new.txt" wt)))
+           (outside (asp-test--agent-buffer root)))
+      (with-current-buffer unsaved (insert "draft"))
+      (unwind-protect
+          (asp-test--with-agents nil
+            (should (seq-find (lambda (w) (string-match-p "1 unsaved buffer(s): new.txt" w))
+                              (agent-shell-perspectives--dispose-warnings wt)))
+            (agent-shell-perspectives--dispose wt "demo" bare)
+            (should-not (buffer-live-p saved))
+            (should (buffer-live-p unsaved))
+            (should (buffer-live-p outside)))
+        (when (buffer-live-p unsaved)
+          (with-current-buffer unsaved (set-buffer-modified-p nil))
+          (kill-buffer unsaved))
+        (kill-buffer outside)))))
+
+(ert-deftest asp-test-mouse-visit-uses-clicked-window ()
+  "A click visits the entry under the mouse, not at point elsewhere."
+  (let ((dash (get-buffer-create "asp-test-dash"))
+        (other (get-buffer-create "asp-test-other"))
+        seen)
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (let* ((w1 (selected-window))
+                 (w2 (split-window)))
+            (set-window-buffer w1 other)
+            (set-window-buffer w2 dash)
+            (with-current-buffer dash
+              (insert "header\n")
+              (agent-shell-perspectives--insert-line "entry" '(:type group :group "g")))
+            (select-window w1)
+            (let ((pos (with-current-buffer dash
+                         (goto-char (point-min)) (forward-line 1) (point))))
+              (cl-letf (((symbol-function 'agent-shell-perspectives-dashboard-visit)
+                         (lambda ()
+                           (setq seen (list (selected-window) (current-buffer)
+                                            (agent-shell-perspectives--entry-at-point))))))
+                (agent-shell-perspectives-dashboard-mouse-visit
+                 `(mouse-1 (,w2 ,pos (0 . 0) 0))))
+              (should (eq (nth 0 seen) w2))
+              (should (eq (nth 1 seen) dash))
+              (should (equal (plist-get (nth 2 seen) :group) "g")))))
+      (kill-buffer dash)
+      (kill-buffer other))))
+
+;;; Treemacs (stubbed: the structs stand in for treemacs's own)
+
+(unless (featurep 'treemacs)
+  (cl-defstruct (treemacs-workspace (:conc-name treemacs-workspace->)
+                                    (:constructor treemacs-workspace->create!))
+    name projects is-disabled?)
+  (cl-defstruct (treemacs-project (:conc-name treemacs-project->)
+                                  (:constructor treemacs-project->create!))
+    name path path-status is-disabled?))
+
+(defmacro asp-test--with-treemacs (&rest body)
+  "Run BODY with treemacs stubbed.  Binds `workspaces' and `persisted'."
+  (declare (indent 0))
+  `(let ((workspaces nil) (persisted nil))
+     (cl-letf (((symbol-function 'agent-shell-perspectives--treemacs-scoped-p)
+                (lambda () t))
+               ((symbol-function 'agent-shell-perspectives--treemacs-buffer)
+                (lambda (_) nil))
+               ((symbol-function 'treemacs--find-workspace-by-name)
+                (lambda (name)
+                  (seq-find (lambda (w) (equal (treemacs-workspace->name w) name))
+                            workspaces)))
+               ((symbol-function 'treemacs-do-create-workspace)
+                (lambda (name)
+                  (let ((w (treemacs-workspace->create! :name name)))
+                    (setq workspaces (append workspaces (list w)))
+                    (list 'success w))))
+               ((symbol-function 'treemacs-do-remove-workspace)
+                (lambda (name &optional _)
+                  (setq workspaces
+                        (seq-remove (lambda (w) (equal (treemacs-workspace->name w) name))
+                                    workspaces))))
+               ((symbol-function 'treemacs--get-path-status) (lambda (_) 'local-readable))
+               ((symbol-function 'treemacs--persist) (lambda () (setq persisted t))))
+       ,@body)))
+
+(defun asp-test--treemacs-paths (name)
+  "Return the project paths of the treemacs workspace of perspective NAME."
+  (mapcar #'treemacs-project->path
+          (treemacs-workspace->projects
+           (treemacs--find-workspace-by-name (format "Perspective %s" name)))))
+
+(ert-deftest asp-test-treemacs-sync ()
+  "The perspective's treemacs workspace shows its worktree."
+  (asp-test--with-treemacs
+    ;; A wrong guess (the 2026-11-23 bug: ~/forge) is replaced.
+    (push (treemacs-workspace->create!
+           :name "Perspective demo/x"
+           :projects (list (treemacs-project->create! :name "forge" :path "/asp/forge")))
+          workspaces)
+    (agent-shell-perspectives--treemacs-sync "demo/x" "/asp/demo-x/")
+    (should (equal (asp-test--treemacs-paths "demo/x") '("/asp/demo-x")))
+    (should persisted)
+    ;; Projects the user added alongside the worktree are kept.
+    (aset (car workspaces) (cl-struct-slot-offset 'treemacs-workspace 'projects)
+          (list (treemacs-project->create! :name "demo-x" :path "/asp/demo-x")
+                (treemacs-project->create! :name "lib" :path "/asp/lib")))
+    (setq persisted nil)
+    (agent-shell-perspectives--treemacs-sync "demo/x" "/asp/demo-x")
+    (should (equal (asp-test--treemacs-paths "demo/x") '("/asp/demo-x" "/asp/lib")))
+    (should-not persisted)
+    ;; A new perspective gets a workspace before treemacs guesses one.
+    (agent-shell-perspectives--treemacs-sync "demo/y" "/asp/demo-y")
+    (should (equal (asp-test--treemacs-paths "demo/y") '("/asp/demo-y")))
+    (agent-shell-perspectives--treemacs-forget "demo/y")
+    (should-not (treemacs--find-workspace-by-name "Perspective demo/y"))))
+
+(ert-deftest asp-test-treemacs-open-and-dispose ()
+  "Opening a worktree sets its treemacs workspace; disposing deletes it."
+  (asp-test--with-persp
+    (asp-test--with-treemacs
+      (let* ((bare (agent-shell-perspectives-clone origin))
+             (wt (agent-shell-perspectives-create "demo" "t" "me")))
+        (should (equal (asp-test--treemacs-paths "demo/t") (list (directory-file-name wt))))
+        (agent-shell-perspectives--dispose wt "demo" bare)
+        (should-not (treemacs--find-workspace-by-name "Perspective demo/t"))))))
+
 (provide 'agent-shell-perspectives-test)
 ;;; agent-shell-perspectives-test.el ends here

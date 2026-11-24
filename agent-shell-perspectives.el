@@ -75,9 +75,26 @@
 (declare-function agent-shell-insert "agent-shell" (&rest args))
 (defvar agent-shell-agent-configs)
 (declare-function +workspace/new "ext:+workspace" (&optional name clone-p))
-(declare-function +workspace/switch-to "ext:+workspace" (index))
+(declare-function +workspace-switch "ext:+workspace" (name &optional auto-create-p))
 (declare-function +workspace/kill "ext:+workspace" (name))
 (declare-function +workspace-list-names "ext:+workspace" ())
+(declare-function +workspace-current-name "ext:+workspace" ())
+(declare-function persp--buffer-in-persps "persp-mode" (buf))
+(declare-function persp-get-current "persp-mode" (&optional frame window))
+(declare-function treemacs-current-scope-type "treemacs-scope" ())
+(declare-function treemacs-persp--format-workspace-name "treemacs-persp" (name))
+(declare-function treemacs--find-workspace-by-name "treemacs-workspaces" (name))
+(declare-function treemacs-do-create-workspace "treemacs-workspaces" (&optional name))
+(declare-function treemacs-do-remove-workspace "treemacs-workspaces" (&optional workspace ask))
+(declare-function treemacs-workspace->projects "treemacs-core-utils" (workspace))
+(declare-function treemacs-workspace-p "treemacs-core-utils" (object))
+(declare-function treemacs-project->path "treemacs-core-utils" (project))
+(declare-function treemacs-project->create! "treemacs-core-utils" (&rest args))
+(declare-function treemacs--get-path-status "treemacs-workspaces" (path))
+(declare-function treemacs--persist "treemacs-persistence" ())
+(declare-function treemacs--rerender-after-workspace-change "treemacs-workspaces" ())
+(declare-function treemacs-scope-shelf->buffer "treemacs-scope" (shelf))
+(defvar treemacs--scope-storage)
 (declare-function forge-get-repository "forge-core" (&rest demand))
 (declare-function forge--list-topics "forge-topics" (spec &optional repo))
 (declare-function forge--topics-spec "forge-topics" (&rest args))
@@ -329,18 +346,62 @@ That is the directory name without the \"PROJECT-\" prefix."
   "Return non-nil if a perspective called NAME is open."
   (member name (agent-shell-perspectives--workspace-names)))
 
+(defun agent-shell-perspectives--current-persp ()
+  "Return the current perspective, across `persp-mode' versions."
+  (if (fboundp 'persp-get-current)
+      (persp-get-current)
+    (with-no-warnings (get-current-persp))))
+
+(defun agent-shell-perspectives--persp-name (persp)
+  "Return the name of PERSP, where nil is persp-mode's nil perspective."
+  (if persp (persp-name persp) persp-nil-name))
+
+(defun agent-shell-perspectives--current-workspace-name ()
+  "Return the name of the current perspective, or nil without `persp-mode'."
+  (cond ((agent-shell-perspectives--doom-p) (+workspace-current-name))
+        ((agent-shell-perspectives--persp-active-p)
+         (agent-shell-perspectives--persp-name (agent-shell-perspectives--current-persp)))))
+
 (defun agent-shell-perspectives--workspace-create (name)
-  "Create the perspective NAME and make it current."
+  "Create the perspective NAME and make it current.
+Signal a user error if that fails, rather than carry on in whichever
+perspective is current and leave the worktree's buffers there."
   (cond ((agent-shell-perspectives--doom-p) (+workspace/new name))
-        ((agent-shell-perspectives--persp-active-p) (persp-switch name))))
+        ((agent-shell-perspectives--persp-active-p) (persp-switch name)))
+  (when (and (or (agent-shell-perspectives--doom-p)
+                 (agent-shell-perspectives--persp-active-p))
+             (not (equal (agent-shell-perspectives--current-workspace-name) name)))
+    (user-error "Could not create perspective %s" name)))
 
 (defun agent-shell-perspectives--workspace-switch (name)
-  "Switch to the perspective NAME if it is open.  Return non-nil on success."
+  "Switch to the perspective NAME if it is open.
+Return non-nil if NAME is then the current perspective.  Doom's
+`+workspace/switch-to' is avoided: it reports failure only as a
+message, and reads a name of digits as an index."
   (when (agent-shell-perspectives--workspace-exists-p name)
     (if (agent-shell-perspectives--doom-p)
-        (+workspace/switch-to name)
+        (ignore-errors (+workspace-switch name))
       (persp-switch name))
-    t))
+    (equal (agent-shell-perspectives--current-workspace-name) name)))
+
+(defun agent-shell-perspectives--buffer-workspace (buffer)
+  "Return the name of a perspective to show BUFFER in.
+That is nil when the current perspective already holds BUFFER, or no
+perspective does; otherwise the first perspective that holds it."
+  (when (and (agent-shell-perspectives--persp-active-p)
+             (fboundp 'persp--buffer-in-persps))
+    (let ((persps (seq-filter #'perspective-p (persp--buffer-in-persps buffer))))
+      (unless (memq (agent-shell-perspectives--current-persp) persps)
+        (and persps (agent-shell-perspectives--persp-name (car persps)))))))
+
+(defun agent-shell-perspectives--show-buffer (buffer)
+  "Show BUFFER, first switching to a perspective that holds it.
+Showing a buffer adds it to the current perspective (Doom does this
+on every buffer switch), so showing it from the wrong one would leave
+a stray copy there."
+  (when-let* ((name (agent-shell-perspectives--buffer-workspace buffer)))
+    (agent-shell-perspectives--workspace-switch name))
+  (pop-to-buffer buffer))
 
 (defun agent-shell-perspectives--workspace-kill (name)
   "Kill the perspective NAME, and its buffers, if it is open."
@@ -369,13 +430,123 @@ dashboard was showing, show it again in the new perspective."
       (message "Worktree no longer exists: %s" (abbreviate-file-name path))
       nil)
      (t
-      (unless (agent-shell-perspectives--workspace-switch name)
+      (agent-shell-perspectives--remember-path name path)
+      (if (agent-shell-perspectives--workspace-switch name)
+          (agent-shell-perspectives--treemacs-sync name path)
         (let ((default-directory (file-name-as-directory path)))
           (agent-shell-perspectives--workspace-create name)
+          ;; Before anything else is shown: treemacs-persp seeds a new
+          ;; perspective's workspace from whatever buffer is current
+          ;; when its timer fires, which may be Doom's fallback buffer.
+          (agent-shell-perspectives--treemacs-sync name path)
           (run-hook-with-args 'agent-shell-perspectives-open-functions path)))
+      (agent-shell-perspectives--sync-dashboard-directory)
       (when dashboard
         (agent-shell-perspectives--ensure-dashboard))
       t))))
+
+;;; Worktree of each perspective
+;;
+;; The dashboard is one buffer shown in every perspective.  Its
+;; `default-directory' follows the worktree of the current one, so
+;; that commands run from it (Doom's treemacs toggle, projectile,
+;; magit) act on that worktree and not on wherever the dashboard was
+;; first created.
+
+(defvar agent-shell-perspectives--paths (make-hash-table :test 'equal)
+  "Worktree path of each perspective, keyed by perspective name.
+Filled as worktrees are opened and the dashboard renders.")
+
+(defun agent-shell-perspectives--remember-path (name path)
+  "Record PATH as the worktree of the perspective NAME."
+  (puthash name (file-name-as-directory path) agent-shell-perspectives--paths))
+
+(defun agent-shell-perspectives--remember-paths (projects)
+  "Record the worktree of every perspective in PROJECTS.
+PROJECTS is as returned by `agent-shell-perspectives--all-projects'."
+  (dolist (proj projects)
+    (dolist (wt (plist-get proj :worktrees))
+      (let ((path (plist-get wt :path)))
+        (agent-shell-perspectives--remember-path
+         (agent-shell-perspectives--workspace-name path (plist-get proj :project))
+         path)))))
+
+(defun agent-shell-perspectives--sync-dashboard-directory ()
+  "Point the dashboard's `default-directory' at the current worktree.
+Outside a worktree perspective, use `agent-shell-perspectives-base-dir'."
+  (when-let* ((buf (get-buffer agent-shell-perspectives-dashboard-buffer)))
+    (let ((dir (or (gethash (agent-shell-perspectives--current-workspace-name)
+                            agent-shell-perspectives--paths)
+                   (file-name-as-directory
+                    (expand-file-name agent-shell-perspectives-base-dir)))))
+      (when (file-directory-p dir)
+        (with-current-buffer buf
+          (setq default-directory dir))))))
+
+;;; Treemacs
+;;
+;; With treemacs scoped to perspectives (treemacs-persp), each
+;; perspective has a treemacs workspace named after it.  treemacs
+;; creates it from the current buffer, after a timer, and keeps it
+;; across sessions, so a wrong guess sticks.  Set it explicitly.
+
+(defun agent-shell-perspectives--treemacs-scoped-p ()
+  "Return non-nil when treemacs workspaces follow perspectives."
+  (and (featurep 'treemacs)
+       (fboundp 'treemacs-current-scope-type)
+       (eq (treemacs-current-scope-type) 'treemacs-persp-scope)))
+
+(defun agent-shell-perspectives--treemacs-workspace-name (name)
+  "Return the name of the treemacs workspace of the perspective NAME."
+  (if (fboundp 'treemacs-persp--format-workspace-name)
+      (treemacs-persp--format-workspace-name name)
+    (format "Perspective %s" name)))
+
+(defun agent-shell-perspectives--treemacs-sync (name path)
+  "Make the treemacs workspace of the perspective NAME show PATH.
+Create the workspace if needed.  Leave it alone if it already holds
+PATH, even among other projects the user added."
+  (when (agent-shell-perspectives--treemacs-scoped-p)
+    (let* ((ws-name (agent-shell-perspectives--treemacs-workspace-name name))
+           (root (directory-file-name (expand-file-name path)))
+           (ws (or (treemacs--find-workspace-by-name ws-name)
+                   (cadr (treemacs-do-create-workspace ws-name)))))
+      (when (and (treemacs-workspace-p ws)
+                 (not (seq-some (lambda (project)
+                                  (equal (agent-shell-perspectives--canonical-path
+                                          (treemacs-project->path project))
+                                         (agent-shell-perspectives--canonical-path root)))
+                                (treemacs-workspace->projects ws))))
+        ;; Not `setf' on the accessor: treemacs is optional, so its
+        ;; structs are unknown when this file is compiled.
+        (aset ws (cl-struct-slot-offset 'treemacs-workspace 'projects)
+              (list (treemacs-project->create!
+                     :name (file-name-nondirectory root)
+                     :path root
+                     :path-status (treemacs--get-path-status root))))
+        (treemacs--persist)
+        ;; A treemacs buffer already open for this perspective still
+        ;; shows the old projects.
+        (when (and (equal (agent-shell-perspectives--current-workspace-name) name)
+                   (agent-shell-perspectives--treemacs-buffer name))
+          (treemacs--rerender-after-workspace-change))))))
+
+(defun agent-shell-perspectives--treemacs-buffer (name)
+  "Return the live treemacs buffer of the perspective NAME, or nil."
+  (when (boundp 'treemacs--scope-storage)
+    (seq-some (lambda (entry)
+                (and (perspective-p (car entry))
+                     (equal (agent-shell-perspectives--persp-name (car entry)) name)
+                     (let ((buf (treemacs-scope-shelf->buffer (cdr entry))))
+                       (and (buffer-live-p buf) buf))))
+              treemacs--scope-storage)))
+
+(defun agent-shell-perspectives--treemacs-forget (name)
+  "Delete the treemacs workspace of the perspective NAME, if any."
+  (when (agent-shell-perspectives--treemacs-scoped-p)
+    (let ((ws-name (agent-shell-perspectives--treemacs-workspace-name name)))
+      (when (treemacs--find-workspace-by-name ws-name)
+        (treemacs-do-remove-workspace ws-name nil)))))
 
 ;;; Git status
 
@@ -644,7 +815,30 @@ Return the worktree path."
     (when-let* ((agents (agent-shell-perspectives--agents-in path)))
       (push (format "%d agent session(s), which will be killed" (length agents))
             warnings))
+    (when-let* ((unsaved (seq-filter #'agent-shell-perspectives--unsaved-p
+                                     (agent-shell-perspectives--buffers-in path))))
+      (push (format "%d unsaved buffer(s): %s" (length unsaved)
+                    (mapconcat #'buffer-name unsaved ", "))
+            warnings))
     (nreverse warnings)))
+
+(defun agent-shell-perspectives--unsaved-p (buffer)
+  "Return non-nil if BUFFER visits a file and has unsaved changes."
+  (and (buffer-file-name buffer) (buffer-modified-p buffer)))
+
+(defun agent-shell-perspectives--buffers-in (path)
+  "Return the buffers whose directory is in PATH.
+That includes buffers of the worktree that ended up in another
+perspective, which killing its own perspective would leave behind.
+Buffers whose name starts with a space or `*' (the dashboard,
+*Messages*, internal buffers) are left out."
+  (seq-filter (lambda (buf)
+                (let ((dir (buffer-local-value 'default-directory buf)))
+                  (and dir
+                       (not (string-match-p "\\`[ *]" (buffer-name buf)))
+                       (not (file-remote-p dir))
+                       (agent-shell-perspectives--path-within-p dir path))))
+              (buffer-list)))
 
 (defun agent-shell-perspectives--gitdir-bare (path bare-path)
   "Return the bare clone that the worktree at PATH points to.
@@ -677,8 +871,16 @@ up even when PATH is already gone or git fails."
       (kill-buffer (plist-get agent :buffer))))
   (when (fboundp 'projectile-remove-known-project)
     (projectile-remove-known-project (file-name-as-directory path)))
-  (agent-shell-perspectives--workspace-kill
-   (agent-shell-perspectives--workspace-name path project))
+  (let ((name (agent-shell-perspectives--workspace-name path project)))
+    (agent-shell-perspectives--workspace-kill name)
+    (agent-shell-perspectives--treemacs-forget name)
+    (remhash name agent-shell-perspectives--paths))
+  ;; Buffers of the worktree in other perspectives.  Unsaved ones are
+  ;; kept (the confirmation listed them), so nothing is lost silently.
+  (dolist (buf (agent-shell-perspectives--buffers-in path))
+    (unless (agent-shell-perspectives--unsaved-p buf)
+      (kill-buffer buf)))
+  (agent-shell-perspectives--sync-dashboard-directory)
   (if (file-directory-p path)
       (condition-case err
           ;; Plain git rather than `magit-worktree-delete', which leaves
@@ -731,6 +933,58 @@ Ask first, listing uncommitted changes, unpushed commits and agents."
     (agent-shell-perspectives-dashboard-refresh)
     (message "Killed %d stale perspective(s)" cleaned)))
 
+(defun agent-shell-perspectives--strays ()
+  "Return buffers in the wrong worktree perspective.
+Each is (PERSPECTIVE BUFFER REASON).  A buffer is stray in a worktree's
+perspective when its directory is outside that worktree; an agent is
+also reported when more than one perspective holds it.  Buffers whose
+name starts with a space or `*' are ignored."
+  (agent-shell-perspectives--remember-paths (agent-shell-perspectives--all-projects))
+  (let ((agents (when (fboundp 'agent-shell-buffers) (agent-shell-buffers)))
+        strays)
+    (dolist (persp (seq-filter #'perspective-p (persp-persps)))
+      (when-let* ((name (agent-shell-perspectives--persp-name persp))
+                  (path (gethash name agent-shell-perspectives--paths)))
+        (dolist (buf (persp-buffers persp))
+          (let ((dir (and (buffer-live-p buf)
+                          (buffer-local-value 'default-directory buf))))
+            (when (and dir
+                       (not (string-match-p "\\`[ *]" (buffer-name buf)))
+                       (not (file-remote-p dir))
+                       (not (agent-shell-perspectives--path-within-p dir path)))
+              (push (list name buf (format "is in %s" (abbreviate-file-name dir)))
+                    strays))))))
+    (dolist (buf agents)
+      (when-let* (((fboundp 'persp--buffer-in-persps))
+                  (persps (seq-filter #'perspective-p (persp--buffer-in-persps buf)))
+                  ((cdr persps)))
+        (push (list (mapconcat #'agent-shell-perspectives--persp-name persps ", ") buf
+                    "agent held by several perspectives")
+              strays)))
+    (nreverse strays)))
+
+;;;###autoload
+(defun agent-shell-perspectives-check ()
+  "List buffers that are in the wrong worktree perspective.
+They get there when a buffer is shown while another perspective is
+current; editing one means editing another worktree's checkout."
+  (interactive)
+  (unless (agent-shell-perspectives--persp-active-p)
+    (user-error "This needs persp-mode"))
+  (let ((strays (agent-shell-perspectives--strays)))
+    (if (null strays)
+        (message "No stray buffers in worktree perspectives")
+      (with-current-buffer (get-buffer-create "*Agent Perspectives Check*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (dolist (stray strays)
+            (insert (format "%-30s %s %s\n" (nth 0 stray)
+                            (buffer-name (nth 1 stray)) (nth 2 stray))))
+          (goto-char (point-min))
+          (special-mode))
+        (display-buffer (current-buffer))))
+    strays))
+
 ;;;###autoload
 (defun agent-shell-perspectives-new-agent (project path)
   "Start a new agent-shell session in the worktree at PATH of PROJECT."
@@ -775,6 +1029,10 @@ Ask first, listing uncommitted changes, unpushed commits and agents."
 
 \\{agent-shell-perspectives-dashboard-mode-map}"
   (setq truncate-lines t)
+  (agent-shell-perspectives--sync-dashboard-directory)
+  ;; Per command, since the dashboard is shared by frames that may be
+  ;; in different perspectives.
+  (add-hook 'pre-command-hook #'agent-shell-perspectives--sync-dashboard-directory nil t)
   (add-hook 'kill-buffer-hook #'agent-shell-perspectives--stop-timer nil t))
 
 (defun agent-shell-perspectives--start-timer ()
@@ -1001,6 +1259,7 @@ WIDTH is the line width."
          (agents (agent-shell-perspectives--all-agents))
          (unplaced (agent-shell-perspectives--unplaced-agents projects agents))
          (sections (agent-shell-perspectives--projects-by-group projects)))
+    (agent-shell-perspectives--remember-paths projects)
     (erase-buffer)
     (dolist (section sections)
       (if (string= (car section) "bare")
@@ -1097,16 +1356,25 @@ WIDTH is the line width."
       ('session
        (let ((buf (plist-get entry :buffer)))
          (if (buffer-live-p buf)
-             (pop-to-buffer buf)
+             (agent-shell-perspectives--show-buffer buf)
            (agent-shell-perspectives-dashboard-refresh))))
       ('group (agent-shell-perspectives-dashboard-toggle-group)))))
 
 (defun agent-shell-perspectives-dashboard-mouse-visit (event)
-  "Visit the entry clicked in EVENT."
+  "Visit the entry clicked in EVENT.
+Act in the clicked window, which need not be the selected one: the
+dashboard is shown in every frame and perspective.  Select it rather
+than use `with-selected-window', which would restore the old window
+after the visit has switched perspective."
   (interactive "e")
-  (when-let* ((pos (posn-point (event-end event))))
-    (goto-char pos)
-    (agent-shell-perspectives-dashboard-visit)))
+  (let* ((posn (event-end event))
+         (window (posn-window posn))
+         (pos (posn-point posn)))
+    (when (and (window-live-p window) pos)
+      (select-window window)
+      (set-buffer (window-buffer window))
+      (goto-char pos)
+      (agent-shell-perspectives-dashboard-visit))))
 
 (defun agent-shell-perspectives--group-at-point ()
   "Return the name of the group containing point."
@@ -1306,7 +1574,8 @@ Bind it to a prefix of your choice."
   "s" #'agent-shell-perspectives-switch
   "d" #'agent-shell-perspectives-dispose
   "a" #'agent-shell-perspectives-new-agent
-  "i" #'agent-shell-perspectives-issues)
+  "i" #'agent-shell-perspectives-issues
+  "k" #'agent-shell-perspectives-check)
 (fset 'agent-shell-perspectives-command-map agent-shell-perspectives-command-map)
 
 (defun agent-shell-perspectives--dashboard-buffer-p (buffer)
