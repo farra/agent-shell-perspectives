@@ -256,12 +256,39 @@ Uses nerd-icons when available, ASCII otherwise.  KEY is one of
                  :path)
       (user-error "No bare clone found for: %s" project)))
 
+(defvar agent-shell-perspectives--worktree-cache (make-hash-table :test 'equal)
+  "Worktrees by bare clone path, as (SIGNATURE . WORKTREES).")
+
+(defun agent-shell-perspectives--worktrees-signature (bare-path)
+  "Return what changes when the worktrees of BARE-PATH change.
+Git keeps a directory per worktree under worktrees/, holding its
+HEAD and the path of its checkout, so adding, removing, moving or
+switching the branch of a worktree changes some of these times."
+  (let ((dir (expand-file-name "worktrees" bare-path)))
+    (when (file-directory-p dir)
+      (cons (file-attribute-modification-time (file-attributes dir))
+            (mapcar (lambda (sub)
+                      (list sub
+                            (file-attribute-modification-time
+                             (file-attributes (expand-file-name "HEAD" sub)))
+                            (file-attribute-modification-time
+                             (file-attributes (expand-file-name "gitdir" sub)))))
+                    (directory-files dir t "\\`[^.]" t))))))
+
 (defun agent-shell-perspectives--worktrees (bare-path)
   "Return the worktrees of the bare clone at BARE-PATH.
 Each is a list (PATH COMMIT BRANCH), as from `magit-list-worktrees',
-without the bare repository itself."
-  (let ((default-directory (file-name-as-directory bare-path)))
-    (seq-remove (lambda (wt) (nth 3 wt)) (magit-list-worktrees))))
+without the bare repository itself.  The list is cached until the
+worktrees change on disk, so a refresh runs no git for a clone
+whose worktrees are as they were."
+  (let ((sig (agent-shell-perspectives--worktrees-signature bare-path))
+        (hit (gethash bare-path agent-shell-perspectives--worktree-cache)))
+    (if (and hit (equal (car hit) sig))
+        (cdr hit)
+      (let ((wts (let ((default-directory (file-name-as-directory bare-path)))
+                   (seq-remove (lambda (wt) (nth 3 wt)) (magit-list-worktrees)))))
+        (puthash bare-path (cons sig wts) agent-shell-perspectives--worktree-cache)
+        wts))))
 
 (defun agent-shell-perspectives--all-projects ()
   "Return every stashed project with its worktrees.
@@ -550,15 +577,45 @@ PATH, even among other projects the user added."
 
 ;;; Git status
 
+(defvar agent-shell-perspectives--status-cache (make-hash-table :test 'equal)
+  "Git status by worktree path, as (TIME . STATUS).")
+
+(defvar agent-shell-perspectives--status-pending (make-hash-table :test 'equal)
+  "The git process updating the status of each worktree path.")
+
+(defconst agent-shell-perspectives--status-max-age 2
+  "Seconds a cached git status is used before it is updated.")
+
+(defconst agent-shell-perspectives--git-status-args
+  '("--no-optional-locks" "status" "--porcelain=v2" "--branch")
+  "Arguments to git for a worktree's status.
+One call gives both the changes and the distance from upstream.
+Without optional locks, git doesn't take the index lock to refresh
+it, which would fail an agent's own git command in that worktree.")
+
+(defconst agent-shell-perspectives--clean-status '(:dirty nil :ahead 0 :behind 0)
+  "The status of a worktree whose status isn't known yet.")
+
+(defun agent-shell-perspectives--parse-git-status (output)
+  "Return a plist (:dirty BOOL :ahead N :behind N) from git status OUTPUT.
+OUTPUT is from `agent-shell-perspectives--git-status-args'."
+  (let ((dirty nil) (ahead 0) (behind 0))
+    (dolist (line (split-string output "\n" t))
+      (cond ((string-match "\\`# branch\\.ab \\+\\([0-9]+\\) -\\([0-9]+\\)" line)
+             (setq ahead (string-to-number (match-string 1 line))
+                   behind (string-to-number (match-string 2 line))))
+            ((not (string-prefix-p "#" line))
+             (setq dirty t))))
+    (list :dirty dirty :ahead ahead :behind behind)))
+
 (defun agent-shell-perspectives--git-status (path)
   "Return a plist (:dirty BOOL :ahead N :behind N) for the worktree at PATH."
   (let ((default-directory (file-name-as-directory path)))
-    (cl-flet ((count (range)
-                (string-to-number
-                 (or (magit-git-string "rev-list" "--count" range) "0"))))
-      (list :dirty (magit-git-string "status" "--porcelain")
-            :ahead (count "@{u}..HEAD")
-            :behind (count "HEAD..@{u}")))))
+    (with-temp-buffer
+      (if (eq 0 (apply #'call-process "git" nil '(t nil) nil
+                       agent-shell-perspectives--git-status-args))
+          (agent-shell-perspectives--parse-git-status (buffer-string))
+        agent-shell-perspectives--clean-status))))
 
 ;;; Agents
 
@@ -875,6 +932,7 @@ up even when PATH is already gone or git fails."
     (agent-shell-perspectives--workspace-kill name)
     (agent-shell-perspectives--treemacs-forget name)
     (remhash name agent-shell-perspectives--paths))
+  (remhash path agent-shell-perspectives--status-cache)
   ;; Buffers of the worktree in other perspectives.  Unsaved ones are
   ;; kept (the confirmation listed them), so nothing is lost silently.
   (dolist (buf (agent-shell-perspectives--buffers-in path))
@@ -1020,9 +1078,6 @@ current; editing one means editing another worktree's checkout."
 (defvar agent-shell-perspectives--refresh-timer nil
   "Timer refreshing the dashboard for git status.")
 
-(defvar agent-shell-perspectives--cache nil
-  "Hash table of git status by path, bound during a render.")
-
 (define-derived-mode agent-shell-perspectives-dashboard-mode special-mode
   "Perspectives"
   "Dashboard of worktrees, their perspectives and agent sessions.
@@ -1051,11 +1106,52 @@ current; editing one means editing another worktree's checkout."
     (setq agent-shell-perspectives--refresh-timer nil)))
 
 (defun agent-shell-perspectives--status (path)
-  "Return the git status of PATH, cached for the current render."
-  (if agent-shell-perspectives--cache
-      (with-memoization (gethash path agent-shell-perspectives--cache)
-        (agent-shell-perspectives--git-status path))
-    (agent-shell-perspectives--git-status path)))
+  "Return the cached git status of PATH, updating it in the background.
+Until the first update arrives, PATH counts as clean.  When an
+update changes the status, the dashboard is refreshed, so rendering
+never waits for git."
+  (let ((hit (gethash path agent-shell-perspectives--status-cache)))
+    (when (or (null hit)
+              (> (- (float-time) (car hit)) agent-shell-perspectives--status-max-age))
+      (agent-shell-perspectives--status-update path))
+    (or (cdr hit) agent-shell-perspectives--clean-status)))
+
+(defun agent-shell-perspectives--status-update (path)
+  "Start updating the git status of PATH, unless an update is running."
+  (unless (gethash path agent-shell-perspectives--status-pending)
+    (let* ((default-directory (file-name-as-directory path))
+           (out (generate-new-buffer " *agent-shell-perspectives-status*" t))
+           (err (generate-new-buffer " *agent-shell-perspectives-status-err*" t))
+           (proc
+            (condition-case nil
+                (make-process
+                 :name "agent-shell-perspectives-status"
+                 :buffer out :stderr err :noquery t :connection-type 'pipe
+                 :command (cons "git" agent-shell-perspectives--git-status-args)
+                 :sentinel (lambda (proc _event)
+                             (unless (process-live-p proc)
+                               (agent-shell-perspectives--status-done proc path out err))))
+              (error (kill-buffer out) (kill-buffer err) nil))))
+      (when proc
+        (puthash path proc agent-shell-perspectives--status-pending)))))
+
+(defun agent-shell-perspectives--status-done (proc path out err)
+  "Record the status of PATH from the finished git PROC.
+OUT and ERR are its output and error buffers, killed here."
+  (remhash path agent-shell-perspectives--status-pending)
+  (let ((status (if (and (eq (process-status proc) 'exit)
+                         (eq (process-exit-status proc) 0)
+                         (buffer-live-p out))
+                    (agent-shell-perspectives--parse-git-status
+                     (with-current-buffer out (buffer-string)))
+                  agent-shell-perspectives--clean-status))
+        (old (cdr (gethash path agent-shell-perspectives--status-cache))))
+    (when (buffer-live-p out) (kill-buffer out))
+    (when-let* ((errproc (get-buffer-process err))) (delete-process errproc))
+    (when (buffer-live-p err) (kill-buffer err))
+    (puthash path (cons (float-time) status) agent-shell-perspectives--status-cache)
+    (unless (equal old status)
+      (agent-shell-perspectives--request-refresh))))
 
 (defun agent-shell-perspectives--active-p (path project agents)
   "Return non-nil if the worktree at PATH of PROJECT is in use.
@@ -1250,7 +1346,6 @@ WIDTH is the line width."
   "Render the dashboard into the current buffer."
   (let* ((inhibit-read-only t)
          (line (line-number-at-pos))
-         (agent-shell-perspectives--cache (make-hash-table :test 'equal))
          (width (- (if-let* ((win (get-buffer-window (current-buffer) t)))
                        (window-body-width win)
                      agent-shell-perspectives-dashboard-width)

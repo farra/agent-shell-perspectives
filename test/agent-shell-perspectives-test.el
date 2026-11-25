@@ -46,6 +46,9 @@ Binds `root' and `origin'.  The base directory has groups \"me\" and \"ref\"."
           (agent-shell-perspectives-extra-groups nil)
           (agent-shell-perspectives-default-group nil)
           (agent-shell-perspectives-open-functions nil)
+          (agent-shell-perspectives--worktree-cache (make-hash-table :test 'equal))
+          (agent-shell-perspectives--status-cache (make-hash-table :test 'equal))
+          (agent-shell-perspectives--status-pending (make-hash-table :test 'equal))
           (process-environment (append '("GIT_CONFIG_GLOBAL=/dev/null"
                                          "GIT_AUTHOR_NAME=Test"
                                          "GIT_AUTHOR_EMAIL=test@example.com"
@@ -202,11 +205,63 @@ AGENTS is a list of (BUFFER STATUS NAME)."
 
 ;;; Dashboard
 
+(defun asp-test--wait-for-status ()
+  "Wait until no git status update is running."
+  (with-timeout (10 (error "Git status updates did not finish"))
+    (while (> (hash-table-count agent-shell-perspectives--status-pending) 0)
+      (accept-process-output nil 0.05))))
+
 (defun asp-test--render ()
-  "Render the dashboard into a temporary buffer and return its text."
+  "Render the dashboard into a temporary buffer and return its text.
+Renders twice, the second time with the git status the first started."
   (with-temp-buffer
     (agent-shell-perspectives--render)
+    (asp-test--wait-for-status)
+    (agent-shell-perspectives--render)
     (buffer-substring-no-properties (point-min) (point-max))))
+
+(ert-deftest asp-test-parse-git-status ()
+  (should (equal (agent-shell-perspectives--parse-git-status
+                  "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -1\n")
+                 '(:dirty nil :ahead 2 :behind 1)))
+  (should (equal (agent-shell-perspectives--parse-git-status
+                  "# branch.oid abc\n# branch.head main\n? new.txt\n")
+                 '(:dirty t :ahead 0 :behind 0))))
+
+(ert-deftest asp-test-status-is-cached-and-async ()
+  "The dashboard's status starts clean, updates in the background, then caches."
+  (asp-test--with-sandbox
+    (agent-shell-perspectives-clone origin)
+    (let ((wt (agent-shell-perspectives-create "demo" "st" "me")))
+      (with-temp-file (expand-file-name "new.txt" wt) (insert "x"))
+      (should (equal (agent-shell-perspectives--status wt)
+                     agent-shell-perspectives--clean-status))
+      (should (gethash wt agent-shell-perspectives--status-pending))
+      (asp-test--wait-for-status)
+      (should (plist-get (agent-shell-perspectives--status wt) :dirty))
+      ;; Fresh, so no second update.
+      (should-not (gethash wt agent-shell-perspectives--status-pending)))))
+
+(ert-deftest asp-test-worktrees-cache-follows-disk ()
+  "The worktree list is cached, and changes when git changes the worktrees."
+  (asp-test--with-sandbox
+    (let ((bare (agent-shell-perspectives-clone origin)))
+      (agent-shell-perspectives-create "demo" "a" "me")
+      (should (equal (mapcar (lambda (w) (nth 2 w)) (agent-shell-perspectives--worktrees bare))
+                     '("a")))
+      (let ((calls 0))
+        (cl-letf* ((orig (symbol-function 'magit-list-worktrees))
+                   ((symbol-function 'magit-list-worktrees)
+                    (lambda () (cl-incf calls) (funcall orig))))
+          (agent-shell-perspectives--worktrees bare)
+          (should (= calls 0))
+          (let ((wt (agent-shell-perspectives-create "demo" "b" "me")))
+            (should (= (length (agent-shell-perspectives--worktrees bare)) 2))
+            (should (= calls 1))
+            ;; Switching a worktree's branch is seen too.
+            (asp-test--git wt "switch" "-q" "-c" "c")
+            (should (member "c" (mapcar (lambda (w) (nth 2 w))
+                                        (agent-shell-perspectives--worktrees bare))))))))))
 
 (ert-deftest asp-test-render ()
   (asp-test--with-sandbox
